@@ -1,0 +1,76 @@
+name: build-image
+
+# Gitea Actions pipeline (runs on the self-hosted dind runner, see kb gitea-instance).
+# GitHub keeps only pages.yml; this file is the canonical build.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unit-tests:
+    # cargo is not in the job image: run the tests in the pinned toolchain container.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: cargo test (rust:1.99-alpine)
+        run: docker run --rm -v "$PWD/rust:/rust" -w /rust rust:1.99-alpine cargo test
+
+  eval:
+    # Build the image and run the compaction harness against it: needle recall,
+    # determinism, compression ratio, per-section budget, surface parity.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t rustysqueezer-eval ./rust
+      # The daemon is the runner's dind, so a published port is not reachable from
+      # the job container; probe name/IP/loopback and use whatever answers.
+      - name: Start container
+        run: |
+          docker run -d --name rsq-eval rustysqueezer-eval
+          ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' rsq-eval)
+          for h in "$ip" rsq-eval localhost; do
+            [ -n "$h" ] || continue
+            if curl -fsS -m 5 "http://$h:8000/health" >/dev/null; then
+              echo "EVAL_HOST=$h" >> "$GITHUB_ENV"; break
+            fi
+          done
+          [ -n "${EVAL_HOST:-}" ] || { echo "no reachable eval container"; exit 1; }
+          echo "reachable via $EVAL_HOST"
+      - name: Compaction harness
+        run: python3 eval/eval.py --url "http://$EVAL_HOST:8000/v1"
+      - name: Anthropic/Ollama surface parity
+        run: python3 eval/surfaces.py --url "http://$EVAL_HOST:8000"
+
+  publish:
+    needs: [unit-tests, eval]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve crate version
+        run: echo "SQUEEZER_VERSION=$(sed -n 's/^version = \"\([^\"]*\)\"/\1/p' rust/Cargo.toml)" >> "$GITHUB_ENV"
+      - name: Log in to the Gitea container registry
+        run: echo "${{ secrets.REGISTRY_TOKEN }}" | docker login git.handtrixxx.com -u homelab-bot --password-stdin
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GH_PAT }}" | docker login ghcr.io -u handtrixx --password-stdin
+      # No :latest tag - the no-latest policy applies to what CI publishes too.
+      - name: Build and push to both registries
+        run: |
+          tags=""
+          for ref in git.handtrixxx.com/homelab/rustysqueezer ghcr.io/handtrixx/rustysqueezer; do
+            tags="$tags -t $ref:$SQUEEZER_VERSION -t $ref:v$SQUEEZER_VERSION -t $ref:$GITHUB_SHA"
+          done
+          docker buildx build --push $tags ./rust
+      - name: Tag the release if this version is not yet tagged
+        run: |
+          if ! git ls-remote --tags origin "refs/tags/v${SQUEEZER_VERSION}" | grep -q .; then
+            git tag "v${SQUEEZER_VERSION}"
+            git push origin "v${SQUEEZER_VERSION}"
+          fi
