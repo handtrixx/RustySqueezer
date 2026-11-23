@@ -26,23 +26,22 @@ jobs:
       - name: Build image
         run: docker build -t rustysqueezer-eval ./rust
       # The daemon is the runner's dind, so a published port is not reachable from
-      # the job container; probe name/IP/loopback and use whatever answers.
+      # the job container. Join the job's own network and use the container name.
       - name: Start container
         run: |
-          docker run -d --name rsq-eval rustysqueezer-eval
-          ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' rsq-eval)
-          for h in "$ip" rsq-eval localhost; do
-            [ -n "$h" ] || continue
-            if curl -fsS -m 5 "http://$h:8000/health" >/dev/null; then
-              echo "EVAL_HOST=$h" >> "$GITHUB_ENV"; break
-            fi
+          net=$(docker network ls --format '{{.Name}}' | grep -E -- '-eval-network$' | head -1)
+          [ -n "$net" ] || { echo "job network not found"; exit 1; }
+          docker rm -f rsq-eval >/dev/null 2>&1 || true
+          docker run -d --name rsq-eval --network "$net" rustysqueezer-eval
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            if curl -fsS -m 3 http://rsq-eval:8000/health >/dev/null; then echo "healthy after ${i}s"; break; fi
+            sleep 1
           done
-          [ -n "${EVAL_HOST:-}" ] || { echo "no reachable eval container"; exit 1; }
-          echo "reachable via $EVAL_HOST"
+          curl -fsS http://rsq-eval:8000/health
       - name: Compaction harness
-        run: python3 eval/eval.py --url "http://$EVAL_HOST:8000/v1"
+        run: python3 eval/eval.py --url "http://rsq-eval:8000/v1"
       - name: Anthropic/Ollama surface parity
-        run: python3 eval/surfaces.py --url "http://$EVAL_HOST:8000"
+        run: python3 eval/surfaces.py --url "http://rsq-eval:8000"
 
   publish:
     needs: [unit-tests, eval]
