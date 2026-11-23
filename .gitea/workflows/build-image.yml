@@ -26,11 +26,16 @@ jobs:
       - name: Build image
         run: docker build -t rustysqueezer-eval ./rust
       # The daemon is the runner's dind, so a published port is not reachable from
-      # the job container. Join the job's own network and use the container name.
+      # the job container. Ask the daemon which network the *running job container*
+      # is on (network names from earlier runs can linger) and join it by name.
       - name: Start container
         run: |
-          net=$(docker network ls --format '{{.Name}}' | grep -E -- '-eval-network$' | head -1)
+          docker network prune -f >/dev/null
+          job=$(docker ps -q --filter "name=JOB-eval" | head -1)
+          [ -n "$job" ] || { echo "job container not found"; exit 1; }
+          net=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$job" | awk '{print $1}')
           [ -n "$net" ] || { echo "job network not found"; exit 1; }
+          echo "job network: $net"
           docker rm -f rsq-eval >/dev/null 2>&1 || true
           docker run -d --name rsq-eval --network "$net" rustysqueezer-eval
           for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -38,6 +43,7 @@ jobs:
             sleep 1
           done
           curl -fsS http://rsq-eval:8000/health
+          echo "rsq-eval" >> "$GITHUB_ENV"
       - name: Compaction harness
         run: python3 eval/eval.py --url "http://rsq-eval:8000/v1"
       - name: Anthropic/Ollama surface parity
