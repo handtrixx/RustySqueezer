@@ -43,7 +43,6 @@ jobs:
             sleep 1
           done
           curl -fsS http://rsq-eval:8000/health
-          echo "rsq-eval" >> "$GITHUB_ENV"
       - name: Compaction harness
         run: python3 eval/eval.py --url "http://rsq-eval:8000/v1"
       - name: Anthropic/Ollama surface parity
